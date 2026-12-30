@@ -180,6 +180,8 @@
     const icon = document.createElementNS(SVG_NS, 'svg');
     icon.classList.add('nrc-icon');
     icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('width', '16');
+    icon.setAttribute('height', '16');
     icon.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS(SVG_NS, 'path');
     path.setAttribute('d', pathData);
@@ -205,17 +207,68 @@
   let isMenuOpen = false;
   let focusedIndex = -1;
   let currentMenuItems = [];
+  let isStyleReady = false;
+  let styleLoadPromise = null;
+  let renderSeq = 0;
+
+  function getHostMountTarget() {
+    return document.fullscreenElement || document.body || document.documentElement;
+  }
+
+  function ensureHostMounted() {
+    if (!menuHost) return;
+    const mountTarget = getHostMountTarget();
+    if (!mountTarget) return;
+    if (!menuHost.isConnected || (document.fullscreenElement && menuHost.parentElement !== document.fullscreenElement) || (!document.fullscreenElement && menuHost.parentElement !== mountTarget && menuHost.parentElement !== document.documentElement)) {
+      mountTarget.appendChild(menuHost);
+    }
+  }
+
+  function loadMenuStyles(root) {
+    if (styleLoadPromise) return styleLoadPromise;
+
+    const cssUrl = chrome.runtime.getURL('menu.css');
+    styleLoadPromise = (async () => {
+      try {
+        if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in root) {
+          const resp = await fetch(cssUrl);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const cssText = await resp.text();
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(cssText);
+          root.adoptedStyleSheets = [sheet];
+          isStyleReady = true;
+          return;
+        }
+      } catch (e) {
+        // Fallback to <link> stylesheet below
+      }
+
+      await new Promise((resolve) => {
+        const styleLink = document.createElement('link');
+        styleLink.rel = 'stylesheet';
+        styleLink.href = cssUrl;
+        const done = () => {
+          isStyleReady = true;
+          resolve();
+        };
+        styleLink.addEventListener('load', done, { once: true });
+        styleLink.addEventListener('error', done, { once: true });
+        root.prepend(styleLink);
+        if (styleLink.sheet) done();
+      });
+    })();
+
+    return styleLoadPromise;
+  }
 
   function initShadowDOM() {
     if (menuHost && shadowRoot && menuContainer) {
-      if (!menuHost.isConnected) {
-        const mountTarget = document.documentElement || document.body;
-        if (mountTarget) mountTarget.appendChild(menuHost);
-      }
+      ensureHostMounted();
       return;
     }
 
-    const mountTarget = document.documentElement || document.body;
+    const mountTarget = getHostMountTarget();
     if (!mountTarget) return;
 
     // Create root host with fixed viewport positioning
@@ -227,11 +280,8 @@
 
     shadowRoot = menuHost.attachShadow({ mode: 'open' });
 
-    // Link stylesheet
-    const styleLink = document.createElement('link');
-    styleLink.rel = 'stylesheet';
-    styleLink.href = chrome.runtime.getURL('menu.css');
-    shadowRoot.appendChild(styleLink);
+    // Load stylesheet once (adoptedStyleSheets survives any DOM reparenting)
+    loadMenuStyles(shadowRoot);
 
     // Wrapper
     menuWrapper = document.createElement('div');
@@ -239,10 +289,13 @@
     menuWrapper.setAttribute('data-darkreader-ignore', 'true');
     shadowRoot.appendChild(menuWrapper);
 
-    // Menu container
+    // Menu container (manual popover promotes it to top layer without reparenting host)
     menuContainer = document.createElement('div');
     menuContainer.className = 'nrc-menu darkreader-ignore';
     menuContainer.setAttribute('data-darkreader-ignore', 'true');
+    if ('popover' in HTMLElement.prototype) {
+      menuContainer.setAttribute('popover', 'manual');
+    }
     menuContainer.tabIndex = -1;
     menuWrapper.appendChild(menuContainer);
 
@@ -399,12 +452,21 @@
   }
 
   function closeMenu() {
+    renderSeq++;
     if (!isMenuOpen || !menuContainer) return;
     detachOpenListeners();
     menuContainer.classList.remove('visible');
     menuContainer.style.visibility = 'hidden';
+    menuContainer.style.display = '';
     menuContainer.style.left = '-9999px';
     menuContainer.style.top = '-9999px';
+    if (typeof menuContainer.hidePopover === 'function') {
+      try {
+        if (menuContainer.matches(':popover-open')) {
+          menuContainer.hidePopover();
+        }
+      } catch (e) {}
+    }
     isMenuOpen = false;
     focusedIndex = -1;
     currentMenuItems = [];
@@ -625,19 +687,10 @@
     }
 
     initShadowDOM();
-
-    // Ensure menuHost mounts inside active modal dialog / top layer / fullscreen container
-    const activeTopLayer = (target?.closest ? target.closest('dialog, [popover]') : null) ||
-                           document.fullscreenElement ||
-                           document.querySelector('dialog[open], [popover]:popover-open');
-    const targetMount = activeTopLayer || document.body || document.documentElement;
-    if (menuHost && targetMount) {
-      if (menuHost.parentElement !== targetMount || menuHost !== targetMount.lastElementChild) {
-        targetMount.appendChild(menuHost);
-      }
-    }
-
+    ensureHostMounted();
     updateThemeClass();
+
+    const mySeq = ++renderSeq;
 
     // 1. Text Selection detection
     const selectedText = window.getSelection()?.toString().trim();
@@ -1117,76 +1170,95 @@
 
     menuContainer.appendChild(itemsList);
 
-    // Prepare container for synchronous layout measurement
-    menuContainer.classList.remove('visible');
-    menuContainer.style.visibility = 'hidden';
-    menuContainer.style.display = 'block';
-    menuContainer.style.left = '-9999px';
-    menuContainer.style.top = '-9999px';
+    function positionAndShow() {
+      if (mySeq !== renderSeq || !menuContainer) return;
 
-    const menuWidth = menuContainer.offsetWidth || 210;
-    const menuHeight = menuContainer.offsetHeight || 220;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+      // Ensure host is mounted and top-layer popover is open before measuring
+      ensureHostMounted();
+      menuContainer.classList.remove('visible');
+      menuContainer.style.visibility = 'hidden';
+      menuContainer.style.display = 'block';
+      menuContainer.style.left = '-9999px';
+      menuContainer.style.top = '-9999px';
 
-    const EDGE_PADDING = 8;
-    const CURSOR_OFFSET = 2;
-
-    let posX = x + CURSOR_OFFSET;
-    let posY = y + CURSOR_OFFSET;
-    let originX = 'left';
-    let originY = 'top';
-
-    // Horizontal adaptation (Right edge / Corner collision)
-    const fitsRight = (x + CURSOR_OFFSET + menuWidth <= vw - EDGE_PADDING);
-    const spaceLeft = x - EDGE_PADDING;
-    const spaceRight = vw - x - EDGE_PADDING;
-
-    if (!fitsRight) {
-      if (spaceLeft >= menuWidth || spaceLeft > spaceRight) {
-        // Open to the left of the cursor
-        posX = x - menuWidth - CURSOR_OFFSET;
-        originX = 'right';
-      } else {
-        // Clamp to right viewport edge
-        posX = vw - menuWidth - EDGE_PADDING;
-        originX = 'right';
+      if (typeof menuContainer.showPopover === 'function') {
+        try {
+          if (menuContainer.isConnected && !menuContainer.matches(':popover-open')) {
+            menuContainer.showPopover();
+          }
+        } catch (e) {}
       }
+
+      const menuWidth = menuContainer.offsetWidth || 210;
+      const menuHeight = menuContainer.offsetHeight || 220;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+
+      const EDGE_PADDING = 8;
+      const CURSOR_OFFSET = 2;
+
+      let posX = x + CURSOR_OFFSET;
+      let posY = y + CURSOR_OFFSET;
+      let originX = 'left';
+      let originY = 'top';
+
+      // Horizontal adaptation (Right edge / Corner collision)
+      const fitsRight = (x + CURSOR_OFFSET + menuWidth <= vw - EDGE_PADDING);
+      const spaceLeft = x - EDGE_PADDING;
+      const spaceRight = vw - x - EDGE_PADDING;
+
+      if (!fitsRight) {
+        if (spaceLeft >= menuWidth || spaceLeft > spaceRight) {
+          // Open to the left of the cursor
+          posX = x - menuWidth - CURSOR_OFFSET;
+          originX = 'right';
+        } else {
+          // Clamp to right viewport edge
+          posX = vw - menuWidth - EDGE_PADDING;
+          originX = 'right';
+        }
+      }
+
+      // Keep posX safely within viewport bounds
+      posX = Math.max(EDGE_PADDING, Math.min(posX, vw - menuWidth - EDGE_PADDING));
+
+      // Vertical adaptation (Bottom edge / Corner collision)
+      const fitsBottom = (y + CURSOR_OFFSET + menuHeight <= vh - EDGE_PADDING);
+      const spaceTop = y - EDGE_PADDING;
+      const spaceBottom = vh - y - EDGE_PADDING;
+
+      if (!fitsBottom) {
+        if (spaceTop >= menuHeight || spaceTop > spaceBottom) {
+          // Open upward from the cursor
+          posY = y - menuHeight - CURSOR_OFFSET;
+          originY = 'bottom';
+        } else {
+          // Clamp to bottom viewport edge
+          posY = vh - menuHeight - EDGE_PADDING;
+          originY = 'bottom';
+        }
+      }
+
+      // Keep posY safely within viewport bounds
+      posY = Math.max(EDGE_PADDING, Math.min(posY, vh - menuHeight - EDGE_PADDING));
+
+      // Apply positions & dynamic transform origin for natural outward expansion
+      menuContainer.style.transformOrigin = `${originY} ${originX}`;
+      menuContainer.style.left = `${posX}px`;
+      menuContainer.style.top = `${posY}px`;
+      menuContainer.style.visibility = 'visible';
+      menuContainer.classList.add('visible');
+      isMenuOpen = true;
+
+      // Attach active listeners only while menu is open
+      attachOpenListeners();
     }
 
-    // Keep posX safely within viewport bounds
-    posX = Math.max(EDGE_PADDING, Math.min(posX, vw - menuWidth - EDGE_PADDING));
-
-    // Vertical adaptation (Bottom edge / Corner collision)
-    const fitsBottom = (y + CURSOR_OFFSET + menuHeight <= vh - EDGE_PADDING);
-    const spaceTop = y - EDGE_PADDING;
-    const spaceBottom = vh - y - EDGE_PADDING;
-
-    if (!fitsBottom) {
-      if (spaceTop >= menuHeight || spaceTop > spaceBottom) {
-        // Open upward from the cursor
-        posY = y - menuHeight - CURSOR_OFFSET;
-        originY = 'bottom';
-      } else {
-        // Clamp to bottom viewport edge
-        posY = vh - menuHeight - EDGE_PADDING;
-        originY = 'bottom';
-      }
+    if (isStyleReady) {
+      positionAndShow();
+    } else {
+      loadMenuStyles(shadowRoot).then(positionAndShow);
     }
-
-    // Keep posY safely within viewport bounds
-    posY = Math.max(EDGE_PADDING, Math.min(posY, vh - menuHeight - EDGE_PADDING));
-
-    // Apply positions & dynamic transform origin for natural outward expansion
-    menuContainer.style.transformOrigin = `${originY} ${originX}`;
-    menuContainer.style.left = `${posX}px`;
-    menuContainer.style.top = `${posY}px`;
-    menuContainer.style.visibility = 'visible';
-    menuContainer.classList.add('visible');
-    isMenuOpen = true;
-
-    // Attach active listeners only while menu is open
-    attachOpenListeners();
   }
 
   // Fast-path point-inside-selection detection

@@ -129,6 +129,8 @@
 
 .nrc-menu {
   position: fixed;
+  inset: auto;
+  margin: 0;
   z-index: 2147483647 !important;
   min-width: var(--nrc-menu-min-width);
   max-width: 320px;
